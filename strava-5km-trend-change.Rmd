@@ -1,0 +1,771 @@
+---
+title: "Strava 5KM trend change"
+subtitle: "Trend change detection with the \"RegimeChange\" package and the PELT algorithm, applied to Strava runs of at least 5KM. See blog post at https://thomasswilliams.github.io/development/r/2026/04/25/chart-challenge-strava-trend-change.html."
+author: "Thomas Williams <https://github.com/thomasswilliams>"
+output:
+  html_document:
+    theme: spacelab
+    # save everything in one big HTML file
+    self_contained: true
+    # make code blocks hideable; show code blocks by default
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+# setting for each chunk
+knitr::opts_chunk$set(echo = TRUE, message = NA, warning = FALSE)
+# remember to set working directory to this file's directory, so cached files are created here
+```
+
+## Libraries
+
+```{r libraries, message = FALSE}
+# httr for API calls and OAuth
+# https://httr.r-lib.org/
+library(httr)
+# A Simple and Robust JSON Parser and Generator for R
+# https://cran.r-project.org/package=jsonlite
+library(jsonlite)
+# lubridate for date handling
+# https://github.com/tidyverse/lubridate/
+library(lubridate)
+# trend change detection
+# https://cran.r-project.org/web/packages/RegimeChange/refman/RegimeChange.html
+library(RegimeChange)
+# interactive, publication-quality graphs
+# https://plotly.com/r/
+library(plotly)
+# dplyr for piping with "%>%"
+library(dplyr, warn.conflicts = FALSE)
+```
+
+---
+
+## Configuration
+
+Edit these values before knitting in RStudio (the client ID and secret need to be filled out, the rest can stay as defaults).
+
+```{r config}
+######################################################
+# Strava API credentials
+# create an app at https://www.strava.com/settings/api
+# set "Authorization Callback Domain" to: localhost
+# paste your app's Client ID and Client Secret below (keep them private, don't commit to Git)
+CLIENT_ID <- "xxxxx"
+CLIENT_SECRET <- "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+# earliest year to include
+# shorter may be better in terms of calculating trend changes
+YEAR_FROM <- 2024L
+# target distance (km)
+# only the first DIST_TARGET_KM km of each run is analysed to keep it consistent, even if total run distances vary
+# much of the naming in this file around 5KM specifically, so changing this will also require other changes to this file
+# such as y-axis in the chart
+DIST_TARGET_KM <- 5L
+# exclude activities slower than this many minutes at 5 km
+# filters out walks :-)
+TIME_LIMIT_MIN <- 50L
+
+# cache files
+# on first knit, fetch Strava data and save to two JSON files
+# for subsequent runs, the JSON files are loaded (no need for API calls)
+# speeds up runs and avoids Strava rate-limiting or errors
+FILE_ACTIVITIES <- "activities.json"
+FILE_STREAMS <- "streams.json"
+
+# if you want to get the data anew, set FORCE_REFRESH to "True"
+# also necessary to set to "True" to get new runs since last fetch
+FORCE_REFRESH <- FALSE
+######################################################
+```
+
+---
+
+## Step 1: Authenticate with Strava
+
+First knit: will open a browser tab to authorise the app. Then, on subsequent knits, the saved token `.httr-oauth` will
+be loaded (or refreshed) from saved file. To force a new login, delete `.httr-oauth`.
+
+(Make sure you have a value for `CLIENT_ID` and `CLIENT_SECRET` above).
+
+```{r auth, class.source = 'fold-hide'}
+# app object with credentials
+strava_app <- httr::oauth_app(
+  appname = "strava",
+  # pass variables defined above
+  key = CLIENT_ID,
+  secret = CLIENT_SECRET
+)
+# URLs for login and authorisation
+strava_endpoint <- httr::oauth_endpoint(
+  authorize = "https://www.strava.com/oauth/authorize",
+  access = "https://www.strava.com/oauth/token"
+)
+# generate an OAuth token for the specified app, endpoint, and scope
+token <- httr::oauth2.0_token(
+  endpoint = strava_endpoint,
+  app = strava_app,
+  # need to read activity for this analysis (including private activity)
+  scope = "activity:read_all",
+  # save token automatically as ".httr-oauth", re-use if exists
+  cache = TRUE,
+  # use the provided URL for OAuth, not localserver
+  use_oob = FALSE
+)
+```
+
+---
+
+## Step 2: Fetch from Strava API, save as JSON files
+
+This chunk only calls the Strava API when the cache files (or data) are missing or when `FORCE_REFRESH` is `TRUE`.
+Otherwise it loads the saved JSON files and should not make any network calls.
+
+Two Strava APIs are called:
+
+ - **activities**: get the list of all activities with metadata (type, date, distance, elapsed time, etc.)
+ - **streams**: for each run, get the time and distance data (e.g. 1 data point per GPS record) to later calculate the
+                time at 5KM
+
+### 2a: Activities
+
+Get data from Strava API (and save to JSON file), or read from local JSON file if present.
+
+```{r fetch-activities, class.source = 'fold-hide'}
+# function to fetch all activities from API, returning a data frame
+fetch_all_activities <- function(token, per_page = 200L) {
+  # initially empty list
+  all_acts <- list()
+  # current page number (start at 1)
+  page <- 1L
+  repeat {
+    # response from API
+    resp <- GET(
+      # API URL
+      "https://www.strava.com/api/v3/athlete/activities",
+      # OAuth token
+      token,
+      # querystring expects number of activities per page and page number for pagination
+      # will end up like "?per_page=200&page=1"
+      query = list(per_page = per_page, page = page)
+    )
+    # if error, stop and print message
+    stop_for_status(resp)
+    # parse response as text and then JSON, flattening nested structures
+    # structure is described at https://developers.strava.com/docs/reference/#api-models-DetailedActivity
+    acts <- content(resp, as = "text", encoding = "UTF-8") %>%
+      fromJSON(flatten = TRUE)
+    # if no activities on this page, leave loop
+    if (length(acts) == 0L) break
+    # otherwise, add to list
+    all_acts[[page]] <- acts
+    # increment page number for next call
+    page <- page + 1L
+  }
+  # combine all pages from list, into one data frame
+  bind_rows(all_acts)
+}
+
+if (!file.exists(FILE_ACTIVITIES) || FORCE_REFRESH) {
+  # either the JSON file does not exist, or we're force refreshing
+  # get from API
+  activities_raw <- fetch_all_activities(token)
+  # save to JSON file
+  write_json(activities_raw, FILE_ACTIVITIES, auto_unbox = TRUE)
+} else {
+  # read from JSON file
+  activities_raw <- read_json(FILE_ACTIVITIES, simplifyVector = TRUE)
+}
+```
+
+### 2b: Filter activities to just "runs"
+
+Filter before fetching detailed GPS data to only make one API call per activity that is determined to be a "run", and is
+at least 5KM.
+
+```{r filter-runs, class.source = 'fold-hide'}
+runs <- activities_raw %>%
+  filter(
+    # sport type is "Run", "VirtualRun", "TrailRun"
+    # see https://developers.strava.com/docs/reference/#api-models-SportType
+    # other types ignored include "Walk", "EBikeRide", "Hike", "WeightTraining" etc.
+    (sport_type == "Run") | (sport_type == "VirtualRun") | (sport_type == "TrailRun"),
+    # from earliest start year onwards (no upper limit)
+    year(as.Date(start_date_local)) >= YEAR_FROM,
+    # total distance in meters is at least 5KM (5000M) as configured above
+    distance >= DIST_TARGET_KM * 1000L
+  ) %>%
+  # keep only fields we want
+  select(id, name, start_date_local, distance, elapsed_time)
+```
+
+### 2c: Get detailed GPS data for each run from Strava API
+
+Yep, what the heading says.
+
+```{r fetch-streams, class.source = 'fold-hide'}
+fetch_stream <- function(activity_id, token) {
+  resp <- GET(
+    paste0("https://www.strava.com/api/v3/activities/", activity_id, "/streams"),
+    token,
+    # only get the "time" and "distance" streams
+    query = list(keys = "time,distance", key_by_type = TRUE)
+  )
+  # leave on error
+  if (http_error(resp)) return(NULL)
+
+  raw <- content(resp, as = "text", encoding = "UTF-8") %>% fromJSON()
+  # if there's no "distance" stream, return a dummy so we cache the "no GPS" result
+  # and not re-fetch this activity again
+  if (is.null(raw$time) || is.null(raw$distance)) {
+    return(list(activity_id = activity_id, no_gps = TRUE))
+  }
+
+  list(
+    activity_id = activity_id,
+    # mark this as "has GPS"
+    no_gps = FALSE,
+    # collection of times (seconds relative to start of activity)
+    time_sec = raw$time$data,
+    # collection of distances, converted to KM (so will be decimals)
+    distance_km = raw$distance$data / 1000L
+  )
+}
+
+if (!file.exists(FILE_STREAMS) || FORCE_REFRESH) {
+  # not in cache - fetch using API for each activity identifier
+  streams_list <- lapply(runs$id, function(id) {
+    # add short delay between calls to avoid hitting rate limits
+    Sys.sleep(0.3)
+    fetch_stream(id, token)
+  })
+  streams_list <- Filter(Negate(is.null), streams_list)
+  write_json(streams_list, FILE_STREAMS, auto_unbox = TRUE)
+} else {
+  # we have a JSOAN file, check that all activity identifiers are present
+  streams_list <- read_json(FILE_STREAMS)
+  # get activity IDs present in JSON file
+  cached_ids <- sapply(streams_list, function(s) as.character(s$activity_id))
+  # get activity IDs present in qualified runs
+  needed_ids <- as.character(runs$id)
+  # find any IDs that are in the runs list but not in the JSON list
+  missing_ids <- setdiff(needed_ids, cached_ids)
+  # if we have any missing, get from streams API
+  if (length(missing_ids) > 0L) {
+    # config changed (e.g. YEAR_FROM) or new runs since last fetch —
+    # fetch only the streams we don't already have and merge.
+    new_streams <- lapply(missing_ids, function(id) {
+      # add short delay between calls to avoid hitting rate limits
+      Sys.sleep(0.3)
+      fetch_stream(id, token)
+    })
+    new_streams <- Filter(Negate(is.null), new_streams)
+    # merge with existing JSON data and overwrite file
+    streams_list <- c(streams_list, new_streams)
+    write_json(streams_list, FILE_STREAMS, auto_unbox = TRUE)
+  }
+}
+
+# flatten to data frame, keeping only runs in the current filtered set
+streams_df <- bind_rows(lapply(streams_list, function(s) {
+  # skip no GPS "dummy" entries
+  if (isTRUE(s$no_gps)) return(NULL)
+  dplyr::tibble(
+    activity_id = as.character(s$activity_id),
+    time_sec = unlist(s$time_sec),
+    distance_km = unlist(s$distance_km)
+  )
+})) %>%
+  # sync to current runs list, in case config changed and we have some extra streams in the JSON file that are no
+  # longer relevant
+  # note it's possible to include runs that don't have streams - extension might be to filter these out
+  filter(activity_id %in% as.character(runs$id))
+```
+
+---
+
+## Step 3: Extract time at 5KM
+
+For each run we take the last GPS point at or before 5KM (distance from variable `DIST_TARGET_KM`) and read the elapsed
+time in minutes. Runs slower than `TIME_LIMIT_MIN` are then removed (these are likely walks).
+
+```{r extract-times}
+time_at_5km <- streams_df %>%
+  # only GPS points at or before the target distance (e.g. 5KM)
+  filter(distance_km <= DIST_TARGET_KM) %>%
+  # for each activity, take the GPS point with the maximum distance (closest to 5KM, but not over)
+  group_by(activity_id) %>%
+  # if there are multiple points with the same distance (e.g. exactly 5KM), take the one with the lowest time (fastest)
+  slice_max(distance_km, n = 1L, with_ties = FALSE) %>%
+  # ungroup to get back to one record per run
+  ungroup() %>%
+  # convert time to minutes
+  mutate(time_at_5km_min = time_sec / 60L) %>%
+  # filter out runs slower than the time limit (e.g. 50 min)
+  filter(time_at_5km_min <= TIME_LIMIT_MIN) %>%
+  # keep just the fields we need - activity identifier, and time at 5KM in minutes
+  select(activity_id, time_at_5km_min)
+```
+
+---
+
+## Step 4: Join metadata & compute time difference from previous run
+
+Make a new data frame `run_times` with date, internal run number, run time at 5KM, and difference from immediate
+previous run time.
+
+```{r build-run-times}
+run_times <- time_at_5km %>%
+  left_join(
+    # match character type
+    runs %>%
+      mutate(id = as.character(id)) %>%
+      select(id, name, start_date_local),
+    by = c("activity_id" = "id") # nolint: keyword_quote_linter
+  ) %>%
+  mutate(run_date = as.Date(start_date_local)) %>%
+  arrange(run_date) %>%
+  mutate(
+    # create a "run number" for internal use
+    run_number = row_number(),
+    # percent difference from immediately preceding run (positive or negative)
+    pct_vs_prev = (time_at_5km_min / lag(time_at_5km_min) - 1L) * 100L
+  ) %>%
+  # get just the fields we want
+  select(run_number, run_date, name, time_at_5km_min, pct_vs_prev)
+```
+
+---
+
+## Step 5: Regime Change detection
+
+The interesting part! Pass a `ts` object to `detect_regimes()` from the **RegimeChange** package. The PELT algorithm
+automatically finds the best number of shifts in the mean, without specifying how many to look for. These are referred
+to as "segments".
+
+(Although can increase `min_segment_length` if we get too many changes and instead want fewer, broader regimes. Too many
+changes lead to "overfitted" e.g. basically a moving trend line.)
+
+```{r regime-detection}
+# ts object of run times at 5KM, ordered by run date, with a frequency of 1 (so, not seasonal)
+times_ts <- ts(run_times$time_at_5km_min, start = 1L, frequency = 1L)
+# detect regime changes
+# will look for a change in mean or variance
+regime_result <- detect_regimes(
+  times_ts,
+  method = "pelt",
+  # at least 5 observations
+  min_segment_length = 5L
+)
+# output from RegimeChange e.g. segments, "changepoints" (the index of the LAST observation in each segment), means
+print(regime_result)
+# basic plot
+plot(regime_result, type = "segments")
+
+# create a vector of the indexes (run numbers) of change points
+# drop the final value - not needed
+cp_indices <- regime_result$changepoints
+cp_indices <- cp_indices[cp_indices < nrow(run_times)]
+# did we get any change points?
+cp_dates <- if (length(cp_indices) > 0L) {
+  run_times$run_date[cp_indices]
+} else {
+  as.Date(character(0L))
+}
+# debug
+message("Regime Change change points at run number(s): ", paste(cp_indices, collapse = ", "))
+
+# vector with 0 (start), then all the indexes of changepoints calculated above, then the number of rows total
+boundaries <- c(0L, cp_indices, nrow(run_times))
+```
+
+---
+
+## Step 6: Assign runs to segment, calculate segment mean
+
+Add a "segment" field to the `run_times` data frame, which contains the segment number (1, 2, 3 etc.) that each run
+belongs to, based on the changepoint indexes as boundaries.
+
+For each segment, calculate the mean time at 5KM and start and end dates. This is used for the chart.
+
+```{r segment-means}
+# add a segment field to the "run_times" data frame which will contain number 1, 2, 3 etc.
+run_times <- run_times %>%
+  mutate(
+    # calculate what segment number each run is in, based on the changepoint indexes as boundaries
+    segment = cut(
+      # the row number of the current run
+      run_number,
+      # boundaries vector
+      breaks = boundaries,
+      # segment numbers start at 1, so we want labels to be 1, 2, 3 etc. (instead of default which is to label with the
+      # range)
+      labels = FALSE,
+      # include the lowest value in the first segment
+      # otherwise, the first changepoint index is not included in any segment, and would get one fewer segment
+      include.lowest = TRUE
+    )
+  )
+
+# create data frame with just the regime change segments - start and stop dates, mean time at 5KM, and number
+# of runs in each segment
+# will use this in chart
+# group by the "segment" field we just added
+segment_means <- run_times %>%
+  # one record per segment
+  group_by(segment) %>%
+  summarise(
+    # first run in segment
+    seg_start = min(run_date),
+    # last run in segment
+    seg_end = max(run_date),
+    # mean time at 5KM
+    # this is the same as the segment mean returned by RegimeChange
+    mean_time = mean(time_at_5km_min),
+    n_runs = n(),
+    .groups = "drop"
+  )
+
+# debug: output regime segments
+segment_means
+```
+
+---
+
+## Step 7: Build tooltip text
+
+Tooltip is a "nice-to-have" added interactivity for the chart. Calculate the tooltip here with necessary helper
+functions.
+
+```{r tooltips, class.source = 'fold-hide'}
+# Convert decimal minutes → "mm:ss" string  (e.g. 39.5 → "39:30")
+fmt_mmss <- function(mins) {
+  m <- floor(mins)
+  s <- round((mins - m) * 60L)
+  sprintf("%d:%02d", m, s)
+}
+
+# format a signed percentage with a plain-English direction label
+fmt_pct <- function(pct) {
+  if (is.na(pct)) return("First run — no previous to compare")
+  # ↓ or ↑ depending on direction of change
+  arrow <- ifelse(pct < 0L, "\u2193", "\u2191")
+  word <- ifelse(pct < 0L, "faster", "slower")
+  sprintf("%s %.1f%% %s than previous", arrow, abs(pct), word)
+}
+# add tooltip HTML field to the "run_times" data frame
+# TODO: could add activity label to help differentiate between hilly/flat runs
+run_times <- run_times %>%
+  mutate(
+    tooltip = paste0(
+      # Line 1: date in bold
+      "<b>", format(run_date, "%d %b %Y"), "</b><br>",
+      # Line 2: time in mm:ss and decimal
+      "Time: <b>", fmt_mmss(time_at_5km_min), "</b>",
+      " (", sprintf("%.1f", time_at_5km_min), " min)<br>",
+      # Line 3: vs previous run
+      mapply(fmt_pct, pct_vs_prev), "<br>"
+    )
+  )
+```
+
+---
+
+## Step 8: Compute Loess smooth
+
+Compute moving average, and add to `run_times`.
+
+```{r loess, class.source = 'fold-hide'}
+loess_fit <- loess(time_at_5km_min ~ as.numeric(run_date), data = run_times, span = 0.6)
+# get the predicted values and standard error for confidence intervals
+loess_pred <- predict(loess_fit, se = TRUE)
+
+# add the loess fit and confidence intervals back to the "run_times" data frame for the chart
+# we could do a separate data frame for the loess fit, but simpler to manage in one data frame (we need to have a
+# similar number of items, and dates, anyway)
+run_times <- run_times %>%
+  mutate(
+    # loess fit values (smoothed time trend) AKA "moving average"
+    loess_fit = loess_pred$fit,
+    # standard error of the loess fit, used to compute confidence intervals
+    loess_se = loess_pred$se.fit,
+    # 95% confidence interval around the loess fit
+    loess_lo = loess_fit - 1.96 * loess_se,
+    loess_hi = loess_fit + 1.96 * loess_se
+  )
+```
+
+---
+
+## Step 9: The chart
+
+```{r chart, fig.width=12, fig.height=6}
+# number of runs
+n_runs <- nrow(run_times)
+# number of regime changes
+n_regimes <- nrow(segment_means)
+
+# for labels, compute improvement between first and last regime
+regime_improvement_pct <- (1L - min(segment_means$mean_time) / max(segment_means$mean_time)) * 100L
+regime_improvement_min <- max(segment_means$mean_time) - min(segment_means$mean_time)
+
+# y-axis labels like "40 min  •  8:00/km"
+# use pace in min/km = time_at_5km_min / 5
+y_breaks <- seq(30L, TIME_LIMIT_MIN, by = 5L)
+y_labels <- sapply(y_breaks, function(t) {
+  # min per km (decimal)
+  pace_total <- t / DIST_TARGET_KM
+  pace_m <- floor(pace_total)
+  pace_s <- round((pace_total - pace_m) * 60L)
+  # label
+  sprintf("%d min  \u2022  %d:%02d/km", t, pace_m, pace_s)
+})
+
+# new figure
+fig <- plot_ly()
+
+# layer 1: Loess ± 95% CI ribbon (clipped to data y-range)
+run_times_clipped <- run_times %>%
+  mutate(
+    loess_lo = pmax(loess_lo, min(time_at_5km_min) - 1L),
+    loess_hi = pmin(loess_hi, max(time_at_5km_min) + 1L)
+  )
+# add to figure
+# all layers are added in similar way: x axis is date, y axis is time at 5KM, data frame is "run_times" (or
+# "run_times_clipped" for the ribbon), and then layer-specific settings for color, hover text, legend etc.
+fig <- fig %>%
+  add_ribbons(
+    data = run_times_clipped,
+    x = ~run_date,
+    ymin = ~loess_lo,
+    ymax = ~loess_hi,
+    # less emphasis
+    fillcolor = "rgba(160,160,160,0.08)",
+    # no line, just the filled area
+    line = list(color = "transparent"),
+    name = "Loess ± 95% CI",
+    # don't show any info on hover
+    hoverinfo = "skip",
+    # don't show in legend
+    showlegend = FALSE
+  )
+
+# layer 2: Loess centre line
+fig <- fig %>%
+  add_lines(
+    data = run_times,
+    x = ~run_date,
+    y = ~loess_fit,
+    line = list(color = "rgba(90,90,90,0.75)", width = 1.8),
+    name = "Moving average",
+    hoverinfo = "skip",
+    showlegend = TRUE
+  )
+
+# layer 3: segment mean horizontal lines
+for (i in seq_len(nrow(segment_means))) {
+  seg <- segment_means[i, ]
+  fig <- fig %>%
+    add_lines(
+      # each segment has a start and end date
+      x = c(seg$seg_start, seg$seg_end),
+      y = seg$mean_time,
+      # prominent line
+      line = list(color = "#C0392B", width = 2.5),
+      name = if (i == 1L) "Segment mean" else NA,
+      # only show 1 (first) in legend
+      showlegend = (i == 1L),
+      hoverinfo = "skip",
+      legendgroup = "regime"
+    )
+}
+
+# layer 4: regime change "change point" (dates) vertical lines
+for (i in seq_along(cp_dates)) {
+  fig <- fig %>%
+    add_lines(
+      x = c(cp_dates[i], cp_dates[i]),
+      y = c(min(y_breaks) - 0.5, max(y_breaks) + 0.5),
+      line = list(
+        color = "rgba(60,60,60,0.35)",
+        width = 1.2,
+        dash = "dash"
+      ),
+      name = if (i == 1L) "Regime change point" else NA,
+      # only show 1 entry in legend
+      showlegend = (i == 1L),
+      hoverinfo = "skip",
+      legendgroup = "cp"
+    )
+}
+
+# layer 5: runs (points)
+fig <- fig %>%
+  add_markers(
+    data = run_times,
+    x = ~run_date,
+    y = ~time_at_5km_min,
+    # use calculated tooltip for tooltip text
+    text = ~tooltip,
+    hoverinfo = "text",
+    marker = list(
+      size = 8L,
+      opacity = 0.85,
+      color = ~run_number,
+      # lighter color for older runs
+      colorscale = list(c(0L, "#AECDE8"), c(1L, "#1A4F72")),
+      showscale = FALSE,
+      # white border around points for better contrast
+      line = list(color = "white", width = 1.2)
+    ),
+    name = "Run",
+    showlegend = TRUE
+  )
+
+# regime mean annotations on far right, just past last run, so don't obscure data points
+x_right <- as.character(max(run_times$run_date) + 5L)
+
+# unfortunately Plotly doesn't hide/show annotations when toggling legend items - another TODO: :-)
+regime_labels <- lapply(seq_len(nrow(segment_means)), function(i) {
+  # for each of the calculated regime changes
+  seg <- segment_means[i, ]
+  # get the pace in min/km for this regime change to include in the label
+  pace_total <- seg$mean_time / DIST_TARGET_KM
+  # split pace into minutes and seconds
+  pace_m <- floor(pace_total)
+  pace_s <- round((pace_total - pace_m) * 60L)
+  list(
+    # to right of the last data point
+    x = x_right,
+    # y-axis location, total 5KM time
+    y = seg$mean_time,
+    # label text with regime mean time in minutes and pace in min/km
+    text = sprintf("<b>%.1f min</b> (%d:%02d/km)", seg$mean_time, pace_m, pace_s),
+    xanchor = "left",
+    yanchor = "middle",
+    xshift = 5L,
+    showarrow = FALSE,
+    # same color as regime mean
+    font = list(color = "#C0392B", size = 11.5)
+  )
+})
+
+# "change point" (date) annotations just above the dashed lines
+cp_labels <- lapply(seq_along(cp_dates), function(i) {
+  list(
+    x = as.character(cp_dates[i]),
+    y = max(y_breaks) + 0.5,
+    # show month and year only
+    text = format(cp_dates[i], "%b %Y"),
+    xanchor = "center",
+    yanchor = "bottom",
+    xshift = -5L,
+    showarrow = FALSE,
+    font = list(color = "rgba(60,60,60,0.65)", size = 10.5)
+  )
+})
+
+# subtitle text
+# helper text: number of runs, number of segments, improvement between first and last segment
+subtitle <- sprintf(
+  "%d runs of at least %dKM and < %d min included \u00b7 %d segment%s detected \u00b7 %.1f min (%.0f%%) improvement between segments", # nolint: line_len
+  n_runs,
+  DIST_TARGET_KM,
+  TIME_LIMIT_MIN,
+  n_regimes, ifelse(n_regimes == 1L, "", "s"),
+  regime_improvement_min,
+  regime_improvement_pct
+)
+
+# final layout
+fig <- fig %>%
+  layout(
+    # title using variables
+    title = list(
+      text = paste0("<b>5KM time trend ", YEAR_FROM,
+                    " to ", year(max(run_times$run_date)), "</b>",
+                    "<br>(trend change = red horizontal line)",
+                    "<br><sup>", subtitle, "</sup>"),
+      x = 0L,
+      # position relative to the plot area, not the axes
+      xref = "paper",
+      # large font
+      font = list(size = 16L)
+    ),
+    xaxis = list(
+      # no x-axis title
+      title = "",
+      # months along x-axis
+      type = "date",
+      # x-axis labels as "Jan 2024", "Feb 2024", etc.
+      tickformat = "%b %Y",
+      # ticks every 1 month - may get crowded if there's a lot of months, Plotly automatically reduces visible
+      dtick = "M1",
+      # remove left/right padding so data runs to the axis edges
+      range = c(
+        as.character(min(run_times$run_date) - 5L),
+        as.character(max(run_times$run_date) + 60L)
+      ),
+      # lighten line color
+      gridcolor = "#eeeeee",
+      showline = TRUE,
+      linecolor = "#cccccc"
+    ),
+    yaxis = list(
+      # no title
+      title = "",
+      tickvals = y_breaks,
+      ticktext = y_labels,
+      range = c(min(y_breaks) - 0.5, max(y_breaks) + 1L),
+      # lighten line colors
+      gridcolor = "#eeeeee",
+      # no axis line
+      showline = FALSE,
+      tickfont = list(size = 11L)
+    ),
+    # tooltips
+    hoverlabel = list(
+      bgcolor = "white",
+      bordercolor = "#dddddd",
+      font = list(size = 13L, family = "monospace", color = "#222222")
+    ),
+    hovermode = "closest",
+    # background colors
+    plot_bgcolor = "white",
+    paper_bgcolor = "white",
+    # horizontal legend below the chart, with smaller font size
+    legend = list(
+      orientation = "h",
+      x = 0L,
+      xanchor = "left",
+      y = -0.18,
+      font = list(size = 11L)
+    ),
+    margin = list(t = 90L, r = 160L, b = 80L, l = 20L),
+    # text annotations
+    annotations = c(regime_labels, cp_labels)
+  ) %>%
+  # buttons
+  config(
+    # remove buttons we don't need
+    modeBarButtonsToRemove = c(
+      "select2d", "lasso2d", "autoScale2d",
+      "hoverClosestCartesian", "hoverCompareCartesian"
+    ),
+    # custom name & dimensions for saving image
+    toImageButtonOptions = list(
+      format = "png",
+      filename = "strava-5km-trend-change",
+      width = 1400L,
+      height = 750L
+    )
+  )
+# output the chart
+fig
+```
+
+```{css, echo=FALSE}
+/* make main container a little wider */
+.main-container {
+  max-width: 1340px;
+}

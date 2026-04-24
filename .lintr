@@ -1,0 +1,43 @@
+linters: all_linters(
+    # use all lint rules - customise some, and disable other (see below)
+    # see linter details at https://lintr.r-lib.org/reference/index.html
+    # --------- customised linters ---------
+    # line lengths of less than 120 characters
+    line_length_linter(120L),
+    # check for unused imports
+    # allow packages referenced for namespace (e.g. pkg::function)
+    # always allow dplyr
+    unused_import_linter(
+      allow_ns_usage = TRUE,
+      except_packages = c("dplyr"),
+      interpret_glue = TRUE
+    ),
+    # variables should be snake case
+    object_name_linter(c("snake_case", "SNAKE_CASE")),
+    # assignment should use specific operators (not equal sign)
+    assignment_linter(
+      operator = c("<-", "<<-", "%<>%")
+    ),
+    # consistent pipes
+    pipe_consistency_linter(pipe = "auto"),
+    # ---------- disabled linters ----------
+    # allow "stop" calls, used in Rmd database connection errors
+    condition_call_linter = NULL,
+    # not cyclomatic complexity
+    cyclocomp_linter = NULL,
+    # allow relative paths (expected by some of the javascript libraries)
+    nonportable_path_linter = NULL,
+    # allow "paste" and "paste0"
+    paste_linter = NULL,
+    # allow comparisons to empty strings for readability
+    nzchar_linter = NULL,
+    # allow one pipe commands
+    one_call_pipe_linter = NULL,
+    # allow redundant calls to "== TRUE" for readability
+    redundant_equals_linter = NULL,
+    # turn off "trailing blank lines"
+    trailing_blank_lines_linter = NULL,
+    # allow calls to "library" (helps with portability)
+    undesirable_function_linter = NULL
+  )
+encoding: "UTF-8"

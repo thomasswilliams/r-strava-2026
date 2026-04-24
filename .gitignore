@@ -1,0 +1,53 @@
+# adapted from https://github.com/github/gitignore/blob/main/R.gitignore
+
+# History files
+.Rhistory
+.Rapp.history
+
+# Session Data files
+.RData
+.RDataTmp
+
+# User-specific files
+.Ruserdata
+
+# Example code in package build process
+*-Ex.R
+
+# Output files from R CMD build
+/*.tar.gz
+
+# Output files from R CMD check
+/*.Rcheck/
+
+# RStudio files
+.Rproj.user/
+
+# knitr and R markdown default cache directories
+*_cache/
+/cache/
+
+# Temporary files created by R markdown
+*.utf8.md
+*.knit.md
+
+# temp files
+[Tt]humbs.db
+.*~
+~$*
+*~
+*.tmp
+*.temp
+*.DS_Store
+
+# ignore saved OAuth token
+.httr-oauth
+
+# ignore JSON files
+activities.json
+streams.json
+
+# ignore generated PNG
+strava-5km-trend-change.png
+# ignore generated HTML
+strava-5km-trend-change.html
